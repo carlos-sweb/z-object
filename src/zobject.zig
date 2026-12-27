@@ -5,13 +5,24 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const property_mod = @import("property.zig");
 const errors_mod = @import("errors.zig");
+const zobject_options = @import("zobject_options");
 
-var global_shape_counter = std.atomic.Value(u32).init(2);
+const use_external_shape_counter = zobject_options.external_shape_counter;
+extern fn zobject_next_shape_id() callconv(.c) u32;
+
+const LocalShapeCounter = struct {
+    var value = std.atomic.Value(u32).init(2);
+};
 
 /// Returns a globally unique, monotonically increasing non-structural shape ID (bit 31 = 1).
 /// Shape ID 1 is reserved for freshly initialized empty objects.
+/// When built with `-Dexternal-shape-counter=true`, delegates to the host-exported
+/// `extern fn zobject_next_shape_id() callconv(.c) u32`.
 pub fn nextGlobalShapeId() u32 {
-    const id = global_shape_counter.fetchAdd(1, .monotonic);
+    if (comptime use_external_shape_counter) {
+        return zobject_next_shape_id();
+    }
+    const id = LocalShapeCounter.value.fetchAdd(1, .monotonic);
     return 0x8000_0000 | (id & 0x7FFF_FFFF);
 }
 

@@ -4,12 +4,35 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const external_shape_counter = b.option(
+        bool,
+        "external-shape-counter",
+        "Use host-provided extern fn zobject_next_shape_id() for multi-.o builds (default: false)",
+    ) orelse false;
+
+    const zobject_options = b.addOptions();
+    zobject_options.addOption(bool, "external_shape_counter", external_shape_counter);
+    const zobject_options_mod = zobject_options.createModule();
+
     // Create zobject module
     const zobject_module = b.addModule("zobject", .{
         .root_source_file = b.path("src/zobject.zig"),
         .target = target,
         .optimize = optimize,
     });
+    zobject_module.addImport("zobject_options", zobject_options_mod);
+
+    const ext_counter_stub: ?*std.Build.Step.Compile = if (external_shape_counter)
+        b.addObject(.{
+            .name = "external_shape_counter_stub",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/external_shape_counter_stub.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        })
+    else
+        null;
 
     const docs_library = b.addLibrary(.{
         .name = "zobject",
@@ -47,6 +70,7 @@ pub fn build(b: *std.Build) void {
         });
 
         unit_tests.root_module.addImport("zobject", zobject_module);
+        if (ext_counter_stub) |stub| unit_tests.root_module.addObject(stub);
 
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
@@ -60,6 +84,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    zobject_tests.root_module.addImport("zobject_options", zobject_options_mod);
+    if (ext_counter_stub) |stub| zobject_tests.root_module.addObject(stub);
 
     const run_zobject_tests = b.addRunArtifact(zobject_tests);
     test_step.dependOn(&run_zobject_tests.step);
