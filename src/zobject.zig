@@ -35,6 +35,14 @@ fn mixStructuralShape(prev_shape: u32, key: []const u8, slot_idx: usize, flags: 
     return if (clean <= 1) clean | 2 else clean;
 }
 
+/// Optional opaque payload attached to a JSObject by C-ABI host plugins.
+pub const NativeExternal = struct {
+    ptr: ?*anyopaque = null,
+    type_tag: u64 = 0,
+    fin: ?*const fn (ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void = null,
+    fin_ctx: ?*anyopaque = null,
+};
+
 /// Generic ECMAScript-compatible Object implementation
 pub fn ZObject(comptime T: type) type {
     return struct {
@@ -61,6 +69,7 @@ pub fn ZObject(comptime T: type) type {
         cached_shape_id: u32 = 0,
         cached_len: u16 = 0,
         active_len: u16 = 0,
+        native_external: ?*NativeExternal = null,
 
         /// Initialize a new ZObject
         pub fn init(allocator: Allocator) Self {
@@ -81,6 +90,11 @@ pub fn ZObject(comptime T: type) type {
 
         /// Deinitialize and free all resources
         pub fn deinit(self: *Self) void {
+            if (self.native_external) |ext| {
+                if (ext.fin) |f| f(ext.fin_ctx, ext.ptr);
+                self.allocator.destroy(ext);
+                self.native_external = null;
+            }
             if (self.cached_len > 0) self.syncPartialRecycle();
             // Free all owned keys (borrowed keys live in external intern pool)
             var it = self.properties.iterator();
@@ -94,6 +108,11 @@ pub fn ZObject(comptime T: type) type {
 
         /// Clear all properties retaining capacity and resetting state flags.
         pub fn clearRetainingCapacity(self: *Self) void {
+            if (self.native_external) |ext| {
+                if (ext.fin) |f| f(ext.fin_ctx, ext.ptr);
+                self.allocator.destroy(ext);
+                self.native_external = null;
+            }
             self.cached_shape_id = 0;
             self.cached_len = 0;
             self.active_len = 0;
