@@ -174,11 +174,21 @@ pub const ShapeCachePin = struct {
     }
 };
 
+/// Dedicated backing allocator for every `Shape` node (and its `owned_key` / `props`).
+///
+/// `Shape`s are linked into the thread-local transition forest (`ShapeThreadState`)
+/// and shared by every `ZObject` on the thread, so their memory must NEVER come from
+/// a `ZObject.allocator`: a short-lived `ArenaAllocator` bulk-freed without calling
+/// `obj.deinit()` would otherwise leave dangling `*Shape` pointers in the forest
+/// (use-after-free on the next transition lookup). `smp_allocator` is thread-safe,
+/// process-lifetime and invisible to `std.testing.allocator` leak accounting.
+const shape_allocator: Allocator = std.heap.smp_allocator;
+
 /// Type-independent hidden class (`Shape`) node in the thread-local transition forest.
 /// Intrusive doubly-linked root/child transition buckets require 0 auxiliary hash-map
-/// allocations and automatically unlink when `rc` drops to 0.
+/// allocations and automatically unlink when `rc` drops to 0. Memory always comes from
+/// `shape_allocator`, independent of the allocator backing any `ZObject`.
 pub const Shape = struct {
-    allocator: Allocator,
     rc: usize,
     shape_id: u32,
     prop_count: u16,
@@ -210,10 +220,9 @@ pub const Shape = struct {
             std.debug.assert(!node.pinned);
             node.unlinkFromLookup();
             const parent = node.parent;
-            const alloc = node.allocator;
-            alloc.free(node.props);
-            alloc.free(node.owned_key);
-            alloc.destroy(node);
+            shape_allocator.free(node.props);
+            shape_allocator.free(node.owned_key);
+            shape_allocator.destroy(node);
             cur = parent;
         }
     }
@@ -254,6 +263,8 @@ pub const Shape = struct {
     }
 
     /// Returns a `+1` retained root `Shape` for a 1-property object `{ key: desc }`.
+    /// `allocator` (the object's allocator) is only compared by identity to select a
+    /// matching `ShapeCachePin`; it is never used to allocate or free the `Shape`.
     pub fn transitionRoot(
         allocator: Allocator,
         key: []const u8,
@@ -269,8 +280,6 @@ pub const Shape = struct {
         while (cur) |s| : (cur = s.sibling_next) {
             if (s.last_key_hash == k_hash and
                 s.desc_bits == d_bits and
-                s.allocator.ptr == allocator.ptr and
-                s.allocator.vtable == allocator.vtable and
                 std.mem.eql(u8, s.owned_key, key))
             {
                 s.retain();
@@ -278,11 +287,11 @@ pub const Shape = struct {
             }
         }
 
-        const owned_key = try allocator.dupe(u8, key);
-        errdefer allocator.free(owned_key);
-        const props = try allocator.alloc(ShapeProp, 1);
-        errdefer allocator.free(props);
-        const node = try allocator.create(Shape);
+        const owned_key = try shape_allocator.dupe(u8, key);
+        errdefer shape_allocator.free(owned_key);
+        const props = try shape_allocator.alloc(ShapeProp, 1);
+        errdefer shape_allocator.free(props);
+        const node = try shape_allocator.create(Shape);
 
         const has_nw = !clean_desc.writable;
         const all_def = isDefaultDataDesc(clean_desc);
@@ -294,7 +303,6 @@ pub const Shape = struct {
 
         const old_head: ?*Shape = if (state.buckets[b_idx]) |p| @ptrCast(@alignCast(p)) else null;
         node.* = .{
-            .allocator = allocator,
             .rc = 1,
             .shape_id = nextFastShapeId(has_nw, !all_def),
             .prop_count = 1,
@@ -323,8 +331,11 @@ pub const Shape = struct {
     }
 
     /// Returns a `+1` retained child `Shape` appending `(key, raw_desc)` after `self`.
+    /// `allocator` (the object's allocator) is only compared by identity to select a
+    /// matching `ShapeCachePin`; it is never used to allocate or free the `Shape`.
     pub fn transitionChild(
         self: *Shape,
+        allocator: Allocator,
         key: []const u8,
         raw_desc: property_mod.PropertyDescriptor,
     ) errors_mod.ZObjectError!*Shape {
@@ -344,13 +355,12 @@ pub const Shape = struct {
             }
         }
 
-        const allocator = self.allocator;
         const new_count: usize = @as(usize, self.prop_count) + 1;
-        const owned_key = try allocator.dupe(u8, key);
-        errdefer allocator.free(owned_key);
-        const props = try allocator.alloc(ShapeProp, new_count);
-        errdefer allocator.free(props);
-        const node = try allocator.create(Shape);
+        const owned_key = try shape_allocator.dupe(u8, key);
+        errdefer shape_allocator.free(owned_key);
+        const props = try shape_allocator.alloc(ShapeProp, new_count);
+        errdefer shape_allocator.free(props);
+        const node = try shape_allocator.create(Shape);
 
         @memcpy(props[0..self.prop_count], self.props);
         props[self.prop_count] = .{
@@ -366,7 +376,6 @@ pub const Shape = struct {
         self.retain();
         const old_head = self.child_buckets[b_idx];
         node.* = .{
-            .allocator = allocator,
             .rc = 1,
             .shape_id = nextFastShapeId(has_nw, !all_def),
             .prop_count = @intCast(new_count),
@@ -607,7 +616,7 @@ pub fn ZObject(comptime T: type) type {
             errdefer if (cur) |s| s.release();
             for (keys_slice) |k| {
                 const next = if (cur) |parent|
-                    try parent.transitionChild(k, default_desc)
+                    try parent.transitionChild(allocator, k, default_desc)
                 else
                     try Shape.transitionRoot(allocator, k, default_desc);
                 if (cur) |parent| parent.release();
@@ -838,7 +847,7 @@ pub fn ZObject(comptime T: type) type {
             try self.ensureFastSlotCapacity(slot_idx + 1);
             const old_shape = self.fastShape();
             const new_shape = if (old_shape) |parent|
-                try parent.transitionChild(key, raw_desc)
+                try parent.transitionChild(self.allocator, key, raw_desc)
             else
                 try Shape.transitionRoot(self.allocator, key, raw_desc);
             if (old_shape) |parent| parent.release();
@@ -1179,7 +1188,7 @@ pub fn ZObject(comptime T: type) type {
             const default_desc = property_mod.PropertyDescriptor.dataDescriptor();
             const old_shape = self.fastShape();
             const target_shape = if (old_shape) |parent|
-                try parent.transitionChild(key, default_desc)
+                try parent.transitionChild(self.allocator, key, default_desc)
             else
                 try Shape.transitionRoot(self.allocator, key, default_desc);
             if (target_shape.shape_id != next_shape) {
@@ -2377,4 +2386,46 @@ test "recyclePreserveShape partial sync on early read" {
     try std.testing.expectEqual(@as(usize, 1), ks.len);
     try std.testing.expectEqualStrings("x", ks[0]);
     try std.testing.expectEqual(@as(?i32, null), obj.get("y"));
+}
+
+test "Shape forest survives an ephemeral ArenaAllocator bulk-freed without obj.deinit (no UAF)" {
+    const testing = std.testing;
+    var arena_shape_id: u32 = 0;
+    {
+        // page_allocator-backed arena: arena.deinit() really munmaps its pages.
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var obj = ZObject(i32).init(arena.allocator());
+        try obj.set("readFile", 1);
+        try obj.set("writeFile", 2);
+        try obj.set("args", 3);
+        // 5+ props force ext_slots out of the arena as well.
+        try obj.set("exists", 4);
+        try obj.set("which", 5);
+        arena_shape_id = obj.shape_id;
+        try testing.expect(obj.isFastMode());
+        // Standard arena idiom: bulk free WITHOUT obj.deinit().
+        arena.deinit();
+    }
+
+    var obj2 = ZObject(i32).init(testing.allocator);
+    defer obj2.deinit();
+    try obj2.set("readFile", 10);
+    try obj2.set("writeFile", 20);
+    try obj2.set("args", 30);
+    try obj2.set("exists", 40);
+    try obj2.set("which", 50);
+    try testing.expect(obj2.isFastMode());
+    // Shapes are shared across allocators on the same thread.
+    try testing.expectEqual(arena_shape_id, obj2.shape_id);
+    try testing.expectEqual(@as(?i32, 10), obj2.get("readFile"));
+    try testing.expectEqual(@as(?i32, 20), obj2.get("writeFile"));
+    try testing.expectEqual(@as(?i32, 30), obj2.get("args"));
+    try testing.expectEqual(@as(?i32, 50), obj2.get("which"));
+
+    // A brand-new root key after the arena is gone must also work.
+    var obj3 = ZObject(i32).init(testing.allocator);
+    defer obj3.deinit();
+    try obj3.set("readFile", 7);
+    try obj3.set("freshKey", 8);
+    try testing.expectEqual(@as(?i32, 8), obj3.get("freshKey"));
 }
