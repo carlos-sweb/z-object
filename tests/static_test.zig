@@ -300,13 +300,13 @@ test "freeze makes properties non-writable" {
     try obj.set("test", 1);
 
     // Get property before freeze
-    const prop_before = obj.properties.get("test");
+    const prop_before = obj.getOwnRecord("test");
     try testing.expect(prop_before.?.descriptor.writable);
 
     obj.freeze();
 
     // Get property after freeze
-    const prop_after = obj.properties.get("test");
+    const prop_after = obj.getOwnRecord("test");
     try testing.expect(!prop_after.?.descriptor.writable);
     try testing.expect(!prop_after.?.descriptor.configurable);
 }
@@ -318,13 +318,13 @@ test "seal makes properties non-configurable" {
     try obj.set("test", 1);
 
     // Get property before seal
-    const prop_before = obj.properties.get("test");
+    const prop_before = obj.getOwnRecord("test");
     try testing.expect(prop_before.?.descriptor.configurable);
 
     obj.seal();
 
     // Get property after seal
-    const prop_after = obj.properties.get("test");
+    const prop_after = obj.getOwnRecord("test");
     try testing.expect(!prop_after.?.descriptor.configurable);
     try testing.expect(prop_after.?.descriptor.writable); // Still writable
 }
